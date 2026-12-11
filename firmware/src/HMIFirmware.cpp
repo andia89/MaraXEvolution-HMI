@@ -105,6 +105,9 @@ RotaryEncoder rotaryEncoder(ENCODER_PIN_A, ENCODER_PIN_B, BUTTON_PIN);
 const long ROTARY_MIN_BOUND = 0;
 const long ROTARY_MAX_BOUND = 12;
 bool recoveryModeActive = false;
+bool hasSavedWiFi = false;
+bool mdnsStarted = false;
+bool otaStarted = false;
 // --- Nextion Display Communication Port ---
 // This gate lets the rest of the HMI resume after a failed flash without
 // accidentally feeding ordinary UI commands into an unfinished TFT transfer.
@@ -419,6 +422,7 @@ void sendEspNowBuffer();
 void sendPendingMqttSettings();
 void resetPairing();
 void manageSettingsRequests();
+void handleWifiConnection();
 
 // --- Display & UI Functions ---
 void updateDisplay();
@@ -629,6 +633,8 @@ void setup()
 
   if (!OFFLINE_MODE)
   {
+    WiFi.mode(WIFI_STA);
+    esp_wifi_set_ps(WIFI_PS_NONE);
     myChannel = WiFi.channel();
     Serial.print("MAC Address: ");
     Serial.println(WiFi.macAddress());
@@ -639,8 +645,6 @@ void setup()
       Serial.println("Error initializing ESP-NOW");
       return;
     }
-    WiFi.mode(WIFI_STA);
-    esp_wifi_set_ps(WIFI_PS_NONE);
     esp_now_register_recv_cb(OnDataRecv);
     esp_now_register_send_cb(OnDataSent);
     memset(&peerInfo, 0, sizeof(peerInfo));
@@ -656,17 +660,20 @@ void setup()
     {
       Serial.println("Broadcast peer added for pairing.");
     }
-    pairingData.id = PAIR_REQUEST;
-    pairingData.channel = myChannel;
-    WiFi.macAddress(pairingData.macAddr);
-    strcpy(pairingData.identifier, espIdentifier);
-    esp_now_send(broadcastAddress, (uint8_t *)&pairingData, sizeof(pairingData));
-    Serial.println("Sent auto-pairing request...");
-    lastPairingRequestTime = millis();
-
-    ArduinoOTA.setHostname(OTA_HOSTNAME);
-    ArduinoOTA.setPassword(OTA_PASSWORD);
-    ArduinoOTA.begin();
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      pairingData.id = PAIR_REQUEST;
+      pairingData.channel = myChannel;
+      WiFi.macAddress(pairingData.macAddr);
+      strcpy(pairingData.identifier, espIdentifier);
+      esp_now_send(broadcastAddress, (uint8_t *)&pairingData, sizeof(pairingData));
+      Serial.println("Sent auto-pairing request...");
+      lastPairingRequestTime = millis();
+    }
+    else
+    {
+      lastPairingRequestTime = 0;
+    }
   }
 
   va_highlight.value(HIGHLIGHT_COLOR);
@@ -712,6 +719,7 @@ void loop()
 
   if (!OFFLINE_MODE)
   {
+    handleWifiConnection();
     tftUpdater.handle();
   }
 
@@ -821,7 +829,10 @@ void loop()
   }
   if (!OFFLINE_MODE)
   {
-    ArduinoOTA.handle();
+    if (otaStarted)
+    {
+      ArduinoOTA.handle();
+    }
     if (portalRunning || profileWebserverRunning)
     {
       server.handleClient();
@@ -890,9 +901,9 @@ void loop()
   {
     stopConfigurationPortal();
   }
-  if (!OFFLINE_MODE && !isPaired && !SIMULATION_MODE)
+  if (!OFFLINE_MODE && !isPaired && !SIMULATION_MODE && WiFi.status() == WL_CONNECTED)
   {
-    if (millis() - lastPairingRequestTime > PAIRING_REQUEST_INTERVAL_MS)
+    if (lastPairingRequestTime == 0 || millis() - lastPairingRequestTime > PAIRING_REQUEST_INTERVAL_MS)
     {
       Serial.println("Not paired. Retrying auto-pairing request...");
 
@@ -951,24 +962,41 @@ void setup_wifi()
   delay(100);
 
   WiFiManager wm;
-  wm.setClass("invert");
-  wm.setMinimumSignalQuality(30);
-  wm.setConfigPortalTimeout(180);
+  hasSavedWiFi = wm.getWiFiIsSaved();
 
   Serial.println("--- Wi-Fi Setup ---");
-  Serial.println("Attempting to connect to saved Wi-Fi...");
-
-  char apName[128];
-  snprintf(apName, sizeof(apName), "%s-Setup", OTA_HOSTNAME);
-
-  bool res = wm.autoConnect(apName);
-
-  if (!res)
+  if (hasSavedWiFi)
   {
-    Serial.println("❌ FAILED to connect to Router (Timeout or wrong creds).");
+    Serial.println("Attempting to connect to saved Wi-Fi...");
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.begin();
+    unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000)
+    {
+      delay(100);
+    }
+  }
+
+  if (WiFi.status() != WL_CONNECTED && (!hasSavedWiFi || recoveryModeActive))
+  {
+    wm.setClass("invert");
+    wm.setMinimumSignalQuality(30);
+    wm.setConfigPortalTimeout(180);
+
+    char apName[128];
+    snprintf(apName, sizeof(apName), "%s-Setup", OTA_HOSTNAME);
+    wm.startConfigPortal(apName);
+    WiFi.mode(WIFI_STA);
+  }
+
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.println("❌ FAILED to connect to Router (will retry in background).");
   }
   else
   {
+    hasSavedWiFi = true;
     Serial.println("✅ connected to Router!");
     Serial.print("   IP Address: ");
     Serial.println(WiFi.localIP());
@@ -976,17 +1004,51 @@ void setup_wifi()
     Serial.println(WiFi.channel());
   }
   WiFi.setSleep(false);
+}
 
-  if (!MDNS.begin(OTA_HOSTNAME))
+void handleWifiConnection()
+{
+  static bool wifiWasConnected = false;
+  static unsigned long lastWifiRetry = 0;
+
+  if (WiFi.status() == WL_CONNECTED)
   {
-    Serial.println("Error setting up MDNS responder!");
+    if (!mdnsStarted)
+    {
+      if (!MDNS.begin(OTA_HOSTNAME))
+      {
+        Serial.println("Error setting up MDNS responder!");
+      }
+      else
+      {
+        Serial.println("MDNS responder started: http://");
+        Serial.print(OTA_HOSTNAME);
+        Serial.println(".local");
+        MDNS.addService("http", "tcp", 80);
+        mdnsStarted = true;
+      }
+    }
+    if (!otaStarted && !recoveryModeActive)
+    {
+      ArduinoOTA.setHostname(OTA_HOSTNAME);
+      ArduinoOTA.setPassword(OTA_PASSWORD);
+      ArduinoOTA.begin();
+      otaStarted = true;
+    }
+    if (!wifiWasConnected)
+    {
+      wifiWasConnected = true;
+      lastPairingRequestTime = 0;
+    }
   }
   else
   {
-    Serial.println("MDNS responder started: http://");
-    Serial.print(OTA_HOSTNAME);
-    Serial.println(".local");
-    MDNS.addService("http", "tcp", 80);
+    wifiWasConnected = false;
+    if (hasSavedWiFi && (millis() - lastWifiRetry >= 15000))
+    {
+      lastWifiRetry = millis();
+      WiFi.reconnect();
+    }
   }
 }
 
